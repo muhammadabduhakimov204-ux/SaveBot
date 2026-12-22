@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import logging
 import os
 import re
@@ -53,20 +54,77 @@ def extract_supported_url(text: str) -> str | None:
     return None
 
 
-def _build_ydl_options(output_dir: str) -> dict[str, Any]:
+def is_youtube_url(url: str) -> bool:
+    """Return True if the URL points to YouTube."""
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == domain or host.endswith(f".{domain}") for domain in ("youtube.com", "youtu.be"))
+
+
+class _YdlLogger:
+    """Forward yt-dlp warnings and errors to the application logger."""
+
+    def debug(self, msg: str) -> None:
+        if msg.startswith("[debug] "):
+            logger.debug(msg)
+
+    def warning(self, msg: str) -> None:
+        logger.warning("yt-dlp: %s", msg)
+
+    def error(self, msg: str) -> None:
+        logger.error("yt-dlp: %s", msg)
+
+
+def _resolve_cookiefile(output_dir: str) -> str | None:
+    """Return path to a Netscape cookies file if configured via file or YOUTUBE_COOKIES env."""
+    cookies_path = os.getenv("COOKIES_FILE", "").strip()
+    if cookies_path and os.path.isfile(cookies_path):
+        return cookies_path
+
+    default_cookies = Path("cookies.txt")
+    if default_cookies.is_file():
+        return str(default_cookies)
+
+    raw_cookies = os.getenv("YOUTUBE_COOKIES", "").strip()
+    if not raw_cookies:
+        return None
+
+    # Support either raw Netscape cookies text or base64-encoded cookies.txt
+    if "\t" not in raw_cookies and "Netscape" not in raw_cookies:
+        try:
+            raw_cookies = base64.b64decode(raw_cookies).decode("utf-8")
+        except Exception:
+            logger.warning("YOUTUBE_COOKIES is not valid base64 or Netscape cookie text.")
+            return None
+
+    target = Path(output_dir) / "cookies.txt"
+    target.write_text(raw_cookies.replace("\\n", "\n"), encoding="utf-8")
+    return str(target)
+
+
+def _build_ydl_options(
+    output_dir: str,
+    cookiefile: str | None = None,
+    player_clients: list[str] | None = None,
+) -> dict[str, Any]:
     """Build yt-dlp options tuned for Telegram's 50 MB video limit."""
     has_ffmpeg = shutil.which("ffmpeg") is not None
     if has_ffmpeg:
         format_selector = (
             "bestvideo[ext=mp4][filesize<45M]+bestaudio[ext=m4a]/"
+            "bestvideo[ext=mp4][filesize_approx<45M]+bestaudio[ext=m4a]/"
             "best[ext=mp4][filesize<49M]/"
+            "best[ext=mp4][filesize_approx<49M]/"
             "best[filesize<49M]/"
-            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+            "best[height<=720][ext=mp4]/"
+            "best[ext=mp4]/best"
         )
     else:
         format_selector = (
             "best[ext=mp4][filesize<49M]/"
+            "best[ext=mp4][filesize_approx<49M]/"
             "best[filesize<49M]/"
+            "best[height<=720][ext=mp4]/"
             "best[ext=mp4]/best"
         )
 
@@ -75,19 +133,22 @@ def _build_ydl_options(output_dir: str) -> dict[str, Any]:
         "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
-        "no_warnings": True,
+        "logger": _YdlLogger(),
         "socket_timeout": 30,
         "retries": 2,
         "max_filesize": MAX_TELEGRAM_FILE_BYTES,
     }
     if has_ffmpeg:
         opts["merge_output_format"] = "mp4"
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    if player_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
     return opts
 
 
-def _download_sync(url: str, output_dir: str) -> dict[str, Any]:
-    """Download video synchronously using yt-dlp (called inside a worker thread)."""
-    opts = _build_ydl_options(output_dir)
+def _extract_with_ydl(url: str, output_dir: str, opts: dict[str, Any]) -> dict[str, Any]:
+    """Run yt-dlp extraction and locate the downloaded file."""
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         if info is None:
@@ -106,7 +167,7 @@ def _download_sync(url: str, output_dir: str) -> dict[str, Any]:
                 files = [
                     os.path.join(output_dir, f)
                     for f in os.listdir(output_dir)
-                    if not f.endswith(".part")
+                    if not f.endswith(".part") and os.path.basename(f) != "cookies.txt"
                 ]
                 if not files:
                     raise FileNotFoundError("Yuklangan video fayli topilmadi.")
@@ -119,6 +180,61 @@ def _download_sync(url: str, output_dir: str) -> dict[str, Any]:
             "width": int(info["width"]) if info.get("width") else None,
             "height": int(info["height"]) if info.get("height") else None,
         }
+
+
+def _download_sync(url: str, output_dir: str) -> dict[str, Any]:
+    """Download video synchronously using yt-dlp (called inside a worker thread)."""
+    cookiefile = _resolve_cookiefile(output_dir) if is_youtube_url(url) else None
+
+    if is_youtube_url(url):
+        attempts: list[tuple[str | None, list[str] | None]] = []
+        if cookiefile:
+            attempts.append((cookiefile, ["web", "mweb", "android"]))
+        else:
+            attempts.append((None, None))
+        # Fallback clients if default YouTube extraction hits bot check or missing JS challenge
+        attempts.append((None, ["android_vr", "tv", "mweb"]))
+
+        last_exc: Exception | None = None
+        for idx, (attempt_cookies, clients) in enumerate(attempts):
+            opts = _build_ydl_options(output_dir, cookiefile=attempt_cookies, player_clients=clients)
+            try:
+                return _extract_with_ydl(url, output_dir, opts)
+            except yt_dlp.utils.DownloadError as exc:
+                last_exc = exc
+                err_lower = str(exc).lower()
+                # Do not retry if the video itself is private, removed, or too large
+                if any(
+                    marker in err_lower
+                    for marker in ("private video", "video unavailable", "has been removed", "max-filesize")
+                ):
+                    raise
+                if idx + 1 < len(attempts):
+                    logger.info("Retrying YouTube download with fallback clients for %s", url)
+        assert last_exc is not None
+        raise last_exc
+
+    opts = _build_ydl_options(output_dir)
+    return _extract_with_ydl(url, output_dir, opts)
+
+
+def _format_download_error(err_text: str) -> str:
+    """Map yt-dlp DownloadError text to a clear Uzbek error message."""
+    err_lower = err_text.lower()
+    if "file is larger than max-filesize" in err_lower or "requested format is not available" in err_lower:
+        return "❌ Video hajmi 50 MB dan katta yoki yuklab olish uchun mos format topilmadi."
+    if "not a bot" in err_lower or "sign in to confirm" in err_lower:
+        return (
+            "❌ YouTube server IP-manzilini chekladi (bot tekshiruvi). "
+            "Serverga YOUTUBE_COOKIES qo'shish kerak."
+        )
+    if "private video" in err_lower or "this video is private" in err_lower:
+        return "❌ Bu video yopiq (private). Faqat ochiq videolarni yuklab olish mumkin."
+    if "video unavailable" in err_lower or "has been removed" in err_lower:
+        return "❌ Video topilmadi yoki o'chirilgan."
+    if "confirm your age" in err_lower or "age-restricted" in err_lower:
+        return "❌ Bu video yosh chekloviga (18+) ega."
+    return "❌ Videoni yuklab bo'lmadi. Havola to'g'ri va video ochiq (private emas) ekanligini tekshiring."
 
 
 @router.message(CommandStart())
@@ -181,15 +297,7 @@ async def handle_text(message: Message, bot: Bot) -> None:
         await status_msg.delete()
     except yt_dlp.utils.DownloadError as exc:
         logger.warning("Download failed for %s: %s", url, exc)
-        err_text = str(exc)
-        if "File is larger than max-filesize" in err_text or "Requested format is not available" in err_text:
-            await status_msg.edit_text(
-                "❌ Video hajmi 50 MB dan katta yoki yuklab olish uchun mos format topilmadi."
-            )
-        else:
-            await status_msg.edit_text(
-                "❌ Videoni yuklab bo'lmadi. Havola to'g'ri va video ochiq (private emas) ekanligini tekshiring."
-            )
+        await status_msg.edit_text(_format_download_error(str(exc)))
     except Exception as exc:
         logger.exception("Unexpected error while processing %s: %s", url, exc)
         await status_msg.edit_text("❌ Xatolik yuz berdi. Keyinroq qayta urinib ko'ring.")
