@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatAction
 from aiogram.filters import Command, CommandStart
 from aiogram.types import FSInputFile, Message
@@ -325,7 +326,9 @@ async def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN environment variable is not set.")
 
-    bot = Bot(token=BOT_TOKEN)
+    # Allow up to 5 minutes for uploading larger videos (up to 50 MB) on slower PaaS networks
+    session = AiohttpSession(timeout=300)
+    bot = Bot(token=BOT_TOKEN, session=session)
     dp = Dispatcher()
     dp.include_router(router)
 
