@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: savebot
+    runtime: docker
+    plan: free
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: PORT
+        value: 8080
+    healthCheckPath: /health
