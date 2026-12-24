@@ -28,3 +28,17 @@ python bot.py
 2. [Render](https://render.com/) da **New +** → **Blueprint** (yoki **Web Service** → **Docker**) ni tanlang (`render.yaml` tayyor).
 3. `BOT_TOKEN` ni Environment Variable sifatida kiriting.
 4. Render Free rejimi 15 daqiqa harakatsizlikdan keyin uxlab qolmasligi uchun [UptimeRobot](https://uptimerobot.com/) da har 5 daqiqada `https://<sizning-app>.onrender.com/health` manzilini ping qiladigan tekin monitor qo'shing.
+
+## Instagram cookies (ixtiyoriy)
+
+Instagram bulut serverlarini ko'pincha `429 Too Many Requests` bilan cheklaydi. Bot akkaunt cookies'i bilan yuklashi uchun:
+
+1. Asosiy emas, **alohida** Instagram akkaunt oching (Instagram uni bloklashi mumkin) va brauzerda unga kiring.
+2. `instagram.com` cookies'ini Netscape formatidagi `cookies.txt` fayliga eksport qiling.
+3. Faylni base64 ga o'girib, nusxalang (PowerShell):
+   ```powershell
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes("$HOME\Downloads\cookies.txt")) | Set-Clipboard
+   ```
+4. Render → **savebot** → **Environment** bo'limida `INSTAGRAM_COOKIES` nomi bilan saqlang.
+
+> ⚠️ Cookies parol kabi maxfiy: GitHub'ga yuklamang va hech kimga yubormang.

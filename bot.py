@@ -63,6 +63,12 @@ def is_youtube_url(url: str) -> bool:
     return any(host == domain or host.endswith(f".{domain}") for domain in ("youtube.com", "youtu.be"))
 
 
+def is_instagram_url(url: str) -> bool:
+    """Return True if the URL points to Instagram."""
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == domain or host.endswith(f".{domain}") for domain in ("instagram.com", "instagr.am"))
+
+
 class _YdlLogger:
     """Forward yt-dlp warnings and errors to the application logger."""
 
@@ -77,8 +83,8 @@ class _YdlLogger:
         logger.error("yt-dlp: %s", msg)
 
 
-def _resolve_cookiefile(output_dir: str) -> str | None:
-    """Return path to a Netscape cookies file if configured via file or YOUTUBE_COOKIES env."""
+def _resolve_cookiefile(output_dir: str, env_name: str) -> str | None:
+    """Return path to a Netscape cookies file if configured via file or the given env variable."""
     cookies_path = os.getenv("COOKIES_FILE", "").strip()
     if cookies_path and os.path.isfile(cookies_path):
         return cookies_path
@@ -87,7 +93,7 @@ def _resolve_cookiefile(output_dir: str) -> str | None:
     if default_cookies.is_file():
         return str(default_cookies)
 
-    raw_cookies = os.getenv("YOUTUBE_COOKIES", "").strip()
+    raw_cookies = os.getenv(env_name, "").strip()
     if not raw_cookies:
         return None
 
@@ -96,7 +102,7 @@ def _resolve_cookiefile(output_dir: str) -> str | None:
         try:
             raw_cookies = base64.b64decode(raw_cookies).decode("utf-8")
         except Exception:
-            logger.warning("YOUTUBE_COOKIES is not valid base64 or Netscape cookie text.")
+            logger.warning("%s is not valid base64 or Netscape cookie text.", env_name)
             return None
 
     target = Path(output_dir) / "cookies.txt"
@@ -193,7 +199,7 @@ def _is_rate_limited(err_text: str) -> bool:
 
 def _download_sync(url: str, output_dir: str) -> dict[str, Any]:
     """Download video synchronously using yt-dlp (called inside a worker thread)."""
-    cookiefile = _resolve_cookiefile(output_dir) if is_youtube_url(url) else None
+    cookiefile = _resolve_cookiefile(output_dir, "YOUTUBE_COOKIES") if is_youtube_url(url) else None
 
     if is_youtube_url(url):
         attempts: list[tuple[str | None, list[str] | None]] = []
@@ -222,6 +228,15 @@ def _download_sync(url: str, output_dir: str) -> dict[str, Any]:
                     logger.info("Retrying YouTube download with fallback clients for %s", url)
         assert last_exc is not None
         raise last_exc
+
+    if is_instagram_url(url):
+        instagram_cookies = _resolve_cookiefile(output_dir, "INSTAGRAM_COOKIES")
+        if instagram_cookies:
+            try:
+                return _extract_with_ydl(url, output_dir, _build_ydl_options(output_dir, cookiefile=instagram_cookies))
+            except yt_dlp.utils.DownloadError as exc:
+                # Expired or malformed cookies must not break links that work anonymously
+                logger.warning("Instagram download with cookies failed, retrying without them: %s", exc)
 
     # Instagram/Facebook often rate-limit shared cloud IPs temporarily (HTTP 429)
     for delay in RATE_LIMIT_RETRY_DELAYS:
