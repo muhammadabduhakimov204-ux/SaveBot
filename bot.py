@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.enums import ChatAction
+from aiogram.enums import ChatAction, ChatType
 from aiogram.filters import Command, CommandStart
 from aiogram.types import FSInputFile, Message
 from dotenv import load_dotenv
@@ -284,6 +284,9 @@ async def handle_help(message: Message) -> None:
 async def handle_text(message: Message, bot: Bot) -> None:
     url = extract_supported_url(message.text or "")
     if not url:
+        # In groups, stay silent on ordinary conversation
+        if message.chat.type != ChatType.PRIVATE:
+            return
         await message.reply(
             "Iltimos, **Instagram**, **YouTube** yoki **Facebook** video havolasini yuboring.",
             parse_mode="Markdown",
