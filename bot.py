@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -30,6 +31,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
 MAX_TELEGRAM_FILE_BYTES = 49 * 1024 * 1024  # 49 MB safe limit under Telegram's 50 MB cap
 DOWNLOAD_SEMAPHORE = asyncio.Semaphore(3)
+RATE_LIMIT_RETRY_DELAYS = (5, 15)  # seconds to wait before retrying after HTTP 429
 
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 SUPPORTED_DOMAINS = (
@@ -183,6 +185,12 @@ def _extract_with_ydl(url: str, output_dir: str, opts: dict[str, Any]) -> dict[s
         }
 
 
+def _is_rate_limited(err_text: str) -> bool:
+    """Return True if the site answered with HTTP 429 (too many requests)."""
+    err_lower = err_text.lower()
+    return "http error 429" in err_lower or "too many requests" in err_lower
+
+
 def _download_sync(url: str, output_dir: str) -> dict[str, Any]:
     """Download video synchronously using yt-dlp (called inside a worker thread)."""
     cookiefile = _resolve_cookiefile(output_dir) if is_youtube_url(url) else None
@@ -215,13 +223,26 @@ def _download_sync(url: str, output_dir: str) -> dict[str, Any]:
         assert last_exc is not None
         raise last_exc
 
-    opts = _build_ydl_options(output_dir)
-    return _extract_with_ydl(url, output_dir, opts)
+    # Instagram/Facebook often rate-limit shared cloud IPs temporarily (HTTP 429)
+    for delay in RATE_LIMIT_RETRY_DELAYS:
+        try:
+            return _extract_with_ydl(url, output_dir, _build_ydl_options(output_dir))
+        except yt_dlp.utils.DownloadError as exc:
+            if not _is_rate_limited(str(exc)):
+                raise
+            logger.info("Rate limited (429), retrying in %ss: %s", delay, url)
+            time.sleep(delay)
+    return _extract_with_ydl(url, output_dir, _build_ydl_options(output_dir))
 
 
 def _format_download_error(err_text: str) -> str:
     """Map yt-dlp DownloadError text to a clear Uzbek error message."""
     err_lower = err_text.lower()
+    if _is_rate_limited(err_text):
+        return (
+            "⏳ Sayt bot serverini vaqtincha chekladi (juda ko'p so'rov). "
+            "Havolangizda xato yo'q — birozdan keyin qayta yuboring."
+        )
     if "file is larger than max-filesize" in err_lower or "requested format is not available" in err_lower:
         return "❌ Video hajmi 50 MB dan katta yoki yuklab olish uchun mos format topilmadi."
     if "not a bot" in err_lower or "sign in to confirm" in err_lower:
