@@ -42,13 +42,14 @@ SUPPORTED_DOMAINS = (
     "facebook.com",
     "fb.watch",
     "fb.com",
+    "tiktok.com",
 )
 
 router = Router()
 
 
 def extract_supported_url(text: str) -> str | None:
-    """Return the first supported Instagram, YouTube, or Facebook URL in text."""
+    """Return the first supported Instagram, YouTube, Facebook, or TikTok URL in text."""
     for match in URL_REGEX.findall(text):
         url = match.rstrip(").,!?")
         host = (urlparse(url).hostname or "").lower()
@@ -67,6 +68,12 @@ def is_instagram_url(url: str) -> bool:
     """Return True if the URL points to Instagram."""
     host = (urlparse(url).hostname or "").lower()
     return any(host == domain or host.endswith(f".{domain}") for domain in ("instagram.com", "instagr.am"))
+
+
+def is_tiktok_url(url: str) -> bool:
+    """Return True if the URL points to TikTok (including vm./vt. short links)."""
+    host = (urlparse(url).hostname or "").lower()
+    return host == "tiktok.com" or host.endswith(".tiktok.com")
 
 
 class _YdlLogger:
@@ -114,6 +121,7 @@ def _build_ydl_options(
     output_dir: str,
     cookiefile: str | None = None,
     player_clients: list[str] | None = None,
+    prefer_h264: bool = False,
 ) -> dict[str, Any]:
     """Build yt-dlp options tuned for Telegram's 50 MB video limit."""
     has_ffmpeg = shutil.which("ffmpeg") is not None
@@ -147,6 +155,8 @@ def _build_ydl_options(
         "retries": 2,
         "max_filesize": MAX_TELEGRAM_FILE_BYTES,
     }
+    if prefer_h264:
+        opts["format_sort"] = ["vcodec:h264"]
     if has_ffmpeg:
         opts["merge_output_format"] = "mp4"
     if cookiefile:
@@ -238,16 +248,19 @@ def _download_sync(url: str, output_dir: str) -> dict[str, Any]:
                 # Expired or malformed cookies must not break links that work anonymously
                 logger.warning("Instagram download with cookies failed, retrying without them: %s", exc)
 
-    # Instagram/Facebook often rate-limit shared cloud IPs temporarily (HTTP 429)
+    # TikTok also serves H.265, which some Telegram clients cannot play
+    prefer_h264 = is_tiktok_url(url)
+
+    # Instagram/Facebook/TikTok often rate-limit shared cloud IPs temporarily (HTTP 429)
     for delay in RATE_LIMIT_RETRY_DELAYS:
         try:
-            return _extract_with_ydl(url, output_dir, _build_ydl_options(output_dir))
+            return _extract_with_ydl(url, output_dir, _build_ydl_options(output_dir, prefer_h264=prefer_h264))
         except yt_dlp.utils.DownloadError as exc:
             if not _is_rate_limited(str(exc)):
                 raise
             logger.info("Rate limited (429), retrying in %ss: %s", delay, url)
             time.sleep(delay)
-    return _extract_with_ydl(url, output_dir, _build_ydl_options(output_dir))
+    return _extract_with_ydl(url, output_dir, _build_ydl_options(output_dir, prefer_h264=prefer_h264))
 
 
 def _format_download_error(err_text: str) -> str:
@@ -278,7 +291,7 @@ def _format_download_error(err_text: str) -> str:
 async def handle_start(message: Message) -> None:
     await message.answer(
         "Assalomu alaykum! 👋\n\n"
-        "Menga **Instagram**, **YouTube** yoki **Facebook** video havolasini (ssilkasini) yuboring — "
+        "Menga **Instagram**, **YouTube**, **Facebook** yoki **TikTok** video havolasini (ssilkasini) yuboring — "
         "men uni sizga video ko'rinishida yuklab beraman.\n\n"
         "ℹ️ Telegram botlari orqali maksimal **50 MB** gacha bo'lgan videolarni yuborish mumkin.",
         parse_mode="Markdown",
@@ -289,7 +302,7 @@ async def handle_start(message: Message) -> None:
 async def handle_help(message: Message) -> None:
     await message.answer(
         "📌 Qanday foydalaniladi:\n"
-        "1. Instagram (Reels, Post), YouTube (Video, Shorts) yoki Facebook'dan video havolasini nusxalang.\n"
+        "1. Instagram (Reels, Post), YouTube (Video, Shorts), Facebook yoki TikTok'dan video havolasini nusxalang.\n"
         "2. Havolani shu botga yuboring.\n"
         "3. Biroz kuting — video tayyor bo'lgach yuboriladi."
     )
@@ -303,7 +316,7 @@ async def handle_text(message: Message, bot: Bot) -> None:
         if message.chat.type != ChatType.PRIVATE:
             return
         await message.reply(
-            "Iltimos, **Instagram**, **YouTube** yoki **Facebook** video havolasini yuboring.",
+            "Iltimos, **Instagram**, **YouTube**, **Facebook** yoki **TikTok** video havolasini yuboring.",
             parse_mode="Markdown",
         )
         return

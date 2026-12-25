@@ -1,6 +1,6 @@
-# SaveBot — Instagram, YouTube & Facebook Video Downloader
+# SaveBot — Instagram, YouTube, Facebook & TikTok Video Downloader
 
-Telegram bot that downloads videos from **Instagram**, **YouTube**, and **Facebook** links and sends them back as playable Telegram videos.
+Telegram bot that downloads videos from **Instagram**, **YouTube**, **Facebook**, and **TikTok** links and sends them back as playable Telegram videos.
 
 ## Mahalliy (kompyuterda) ishga tushirish
 
